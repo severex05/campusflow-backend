@@ -14,6 +14,12 @@ const SUPABASE_URL = process.env.SUPABASE_URL
 const SUPABASE_ANON_KEY = process.env.SUPABASE_ANON_KEY
 const anthropic = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY })
 
+// cliente admin (service role) — só usado pra excluir conta (precisa apagar o usuário do Auth,
+// o que a chave anon/RLS não permite). Sem essa env var, a exclusão de conta fica indisponível.
+const supabaseAdmin = process.env.SUPABASE_SERVICE_ROLE_KEY
+  ? createClient(SUPABASE_URL, process.env.SUPABASE_SERVICE_ROLE_KEY, { auth: { persistSession: false } })
+  : null
+
 const app = express()
 app.use(cors({ origin: process.env.FRONTEND_URL || '*' }))
 app.use(express.json({ limit: '2mb' }))
@@ -524,6 +530,55 @@ app.post('/api/tutor/conversas/:id/mensagens', authMiddleware, async (req, res) 
   await req.sb.from('tutor_conversas').update({ updated_at: new Date().toISOString() }).eq('id', conversa.id)
 
   res.json({ userMsg, assistantMsg })
+})
+
+// apaga todos os arquivos do usuário no bucket 'materiais' (estrutura: {user_id}/{disciplina_id}/{arquivo})
+async function limparStorageMateriais(sbAdmin, userId) {
+  const { data: pastas } = await sbAdmin.storage.from('materiais').list(userId)
+  for (const pasta of pastas || []) {
+    const { data: arquivos } = await sbAdmin.storage.from('materiais').list(`${userId}/${pasta.name}`)
+    if (arquivos?.length) {
+      await sbAdmin.storage.from('materiais').remove(arquivos.map((a) => `${userId}/${pasta.name}/${a.name}`))
+    }
+  }
+}
+
+// ---------- EXCLUIR CONTA (exigência Apple Guideline 5.1.1(v) p/ App Store) ----------
+// Apaga de verdade: arquivos no Storage, todas as linhas do usuário nas tabelas do app e o
+// próprio usuário no Supabase Auth. Precisa da service role key (admin), diferente do resto
+// do backend que usa só o JWT do usuário.
+app.post('/api/user/excluir-conta', authMiddleware, async (req, res) => {
+  if (!supabaseAdmin) return res.status(503).json({ error: 'Exclusão de conta indisponível no momento' })
+  const userId = req.user.id
+  try {
+    await limparStorageMateriais(supabaseAdmin, userId)
+
+    const { data: simulados } = await supabaseAdmin.from('simulados').select('id').eq('user_id', userId)
+    const simuladoIds = (simulados || []).map((s) => s.id)
+    if (simuladoIds.length) await supabaseAdmin.from('simulado_questoes').delete().in('simulado_id', simuladoIds)
+    await supabaseAdmin.from('simulado_tentativas').delete().eq('user_id', userId)
+
+    const { data: conversas } = await supabaseAdmin.from('tutor_conversas').select('id').eq('user_id', userId)
+    const conversaIds = (conversas || []).map((c) => c.id)
+    if (conversaIds.length) await supabaseAdmin.from('tutor_mensagens').delete().in('conversa_id', conversaIds)
+    await supabaseAdmin.from('tutor_conversas').delete().eq('user_id', userId)
+
+    await supabaseAdmin.from('simulados').delete().eq('user_id', userId)
+    await supabaseAdmin.from('materiais').delete().eq('user_id', userId)
+    await supabaseAdmin.from('tarefas').delete().eq('user_id', userId)
+    await supabaseAdmin.from('eventos').delete().eq('user_id', userId)
+    await supabaseAdmin.from('disciplinas').delete().eq('user_id', userId)
+    await supabaseAdmin.from('profiles').delete().eq('id', userId)
+
+    const { error: delAuthErr } = await supabaseAdmin.auth.admin.deleteUser(userId)
+    if (delAuthErr) console.warn('[EXCLUIR CONTA] Falha ao apagar usuário Supabase Auth:', delAuthErr.message)
+
+    console.log('[EXCLUIR CONTA] Conta excluída:', userId)
+    res.json({ sucesso: true })
+  } catch (err) {
+    console.error('[EXCLUIR CONTA] Erro:', err.message)
+    res.status(500).json({ error: 'Não foi possível excluir a conta agora. Tente de novo em alguns instantes.' })
+  }
 })
 
 const PORT = process.env.PORT || 3001
